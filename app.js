@@ -410,21 +410,135 @@ function normalizeDatabase(raw,{strict=false}={}){
   return next;
 }
 
-let db,loadError='',unreadDatabase=null;
-try{unreadDatabase=localStorage.getItem(LS);db=normalizeDatabase(unreadDatabase===null?seed():JSON.parse(unreadDatabase));}
-catch(e){loadError=e.message||'Não foi possível ler os dados.';db=normalizeDatabase({...seed(),...Object.fromEntries(DB_ARRAYS.map(k=>[k,[]]))});}
+/* ============ armazenamento ============
+   O localStorage de allanwag.github.io (~5 MB) é um só para todos os apps da conta — PVGest, Gefaz Calda,
+   Gefaz Conta, Codex. O banco do Gefaz360 e o ponto de recuperação (que dobrava o uso) ficam no IndexedDB
+   'gefaz360-dados', com cota de gigabytes. No localStorage sobra só um espelho pequeno em LS — talhões,
+   defensivos e receitas —, que é o que o Gefaz Calda lê e onde ele acrescenta receitas ("Enviar ao Gefaz360").
+   Sem IndexedDB (navegador antigo ou bloqueado), tudo segue no localStorage como antes. */
+const IDB_DADOS='gefaz360-dados';
+function armazemLocal(){
+  const chave=n=>({db:LS,recovery:LS_RECOVERY,'db-unread':LS+'-unread'})[n];
+  return {tipo:'localStorage',get:async n=>localStorage.getItem(chave(n)),
+    set:async pares=>{for(const [n,v] of pares)localStorage.setItem(chave(n),v);}};
+}
+/* abre na versão atual (sem número fixo); se o banco existir sem o store 'kv' — upgrade abortado ou criado
+   por outro script —, reabre uma versão acima para criá-lo, em vez de cair no localStorage para sempre */
+function armazemIndexedDB(versao){return new Promise((res,rej)=>{
+  const to=setTimeout(()=>rej(new Error('o IndexedDB não respondeu')),4000);
+  let rq;try{rq=versao?indexedDB.open(IDB_DADOS,versao):indexedDB.open(IDB_DADOS);}catch(e){clearTimeout(to);rej(e);return;}
+  rq.onupgradeneeded=()=>{if(!rq.result.objectStoreNames.contains('kv'))rq.result.createObjectStore('kv');};
+  rq.onblocked=()=>{clearTimeout(to);rej(new Error('IndexedDB bloqueado'));};
+  rq.onerror=()=>{clearTimeout(to);rej(rq.error);};
+  rq.onsuccess=()=>{clearTimeout(to);const conexao=rq.result;
+    if(!conexao.objectStoreNames.contains('kv')){const v=conexao.version+1;conexao.close();
+      if(versao)rej(new Error('não foi possível criar o armazenamento'));else armazemIndexedDB(v).then(res,rej);return;}
+    conexao.onversionchange=()=>conexao.close();
+    const tx=(modo,fn)=>new Promise((ok,falha)=>{
+      const t=conexao.transaction('kv',modo),pedido=fn(t.objectStore('kv'));
+      t.oncomplete=()=>ok(pedido?.result);t.onerror=()=>falha(t.error);
+      t.onabort=()=>falha(t.error||new Error('gravação cancelada pelo navegador'));});
+    /* set grava vários pares numa transação só: ou entram todos, ou nenhum */
+    res({tipo:'indexedDB',get:n=>tx('readonly',s=>s.get(n)).then(v=>v??null),
+      set:pares=>tx('readwrite',s=>{pares.forEach(([n,v])=>s.put(v,n));})});
+  };
+});}
+async function abrirArmazem(){
+  try{if(globalThis.indexedDB)return await armazemIndexedDB();}catch(e){/* segue no localStorage */}
+  return armazemLocal();
+}
+/* espelho: `_base` lista os ids que o Gefaz360 escreveu, para separar o que o Gefaz Calda acrescentou
+   (id novo) do que o Gefaz360 excluiu (não pode voltar). `cafe` como texto faz uma versão antiga do
+   Gefaz360, ainda aberta em outra aba, recusar o espelho em vez de carregá-lo como se fosse o banco. */
+const ehEspelho=texto=>{try{return JSON.parse(texto)?._espelho==='gefaz360';}catch(e){return false;}};
+function espelhoDe(d){
+  const ids=k=>d[k].map(x=>x.id);
+  return JSON.stringify({_espelho:'gefaz360',version:DB_VERSION,cafe:'os dados completos ficam no IndexedDB gefaz360-dados',
+    talhoes:d.talhoes,defensivos:d.defensivos,receitas:d.receitas,_base:{defensivos:ids('defensivos'),receitas:ids('receitas')}});
+}
+/* incorpora defensivos e receitas que outro app acrescentou ao espelho; devolve quantos entraram */
+function mesclaEspelho(texto){
+  let m;try{m=JSON.parse(texto);}catch(e){return 0;}
+  if(!m||typeof m!=='object')return 0;
+  const idOk=x=>x&&typeof x.id==='string'&&/^[A-Za-z0-9._:-]{1,128}$/.test(x.id);
+  const novos=k=>(Array.isArray(m[k])?m[k]:[]).filter(x=>idOk(x)&&!(m._base?.[k]||[]).includes(x.id)&&!db[k].some(y=>y.id===x.id));
+  const defs=novos('defensivos').map(p=>({id:p.id,nome:String(p.nome||'Produto'),classe:String(p.classe||'—'),unidade:String(p.unidade||'L'),
+    preco:+p.preco||0,qtd:+p.qtd||0,min:+p.min||0,carencia:+p.carencia||0,reentrada:+p.reentrada||0}));
+  const produtos=new Set([...db.defensivos,...defs].map(p=>p.id));
+  const recs=novos('receitas').map(r=>({id:r.id,nome:String(r.nome||'Receita'),cultura:String(r.cultura||''),alvo:String(r.alvo||''),
+    volumeHa:+r.volumeHa||200,itens:(Array.isArray(r.itens)?r.itens:[]).filter(i=>produtos.has(i?.prodId)).map(i=>({prodId:i.prodId,dose:+i.dose||0}))}));
+  db.defensivos.push(...defs);db.receitas.push(...recs);
+  return defs.length+recs.length;
+}
+
+let armazem=armazemLocal(),carregando=true,temRecuperacao=false;
+const bancoVazio=()=>normalizeDatabase({...seed(),...Object.fromEntries(DB_ARRAYS.map(k=>[k,[]]))});
+/* provisório: iniciar() substitui pelo banco lido do armazém antes do primeiro render */
+let db=normalizeDatabase(seed()),loadError='',unreadDatabase=null;
+function carregaBanco(ler){
+  try{unreadDatabase=ler();db=normalizeDatabase(unreadDatabase===null?seed():JSON.parse(unreadDatabase));loadError='';}
+  catch(e){loadError=e.message||'Não foi possível ler os dados.';db=bancoVazio();}
+}
+/* primeira abertura com IndexedDB: copia banco, ponto de recuperação e bytes ilegíveis, confere a cópia e só
+   então troca o banco do localStorage pelo espelho — é isso que devolve o espaço aos outros apps */
+async function migraDoLocalStorage(ls){
+  const pares=[['db',ls]];
+  for(const [nome,chave] of [['recovery',LS_RECOVERY],['db-unread',LS+'-unread']]){const v=localStorage.getItem(chave);if(v!==null)pares.push([nome,v]);}
+  await armazem.set(pares);
+  if((await armazem.get('db'))!==ls){await armazem.set([['db',null]]).catch(()=>{});throw new Error('a cópia para o IndexedDB não confere');}
+  let espelho;try{espelho=espelhoDe(normalizeDatabase(JSON.parse(ls)));}catch(e){return ls;}  /* ilegível: fica como está até a recuperação */
+  localStorage.setItem(LS,espelho);localStorage.removeItem(LS_RECOVERY);localStorage.removeItem(LS+'-unread');
+  return ls;
+}
+async function iniciar(){
+  let ler=()=>null;
+  try{
+    armazem=await abrirArmazem();const bruto=await armazem.get('db');ler=()=>bruto;
+    if(armazem.tipo==='indexedDB'&&bruto===null){
+      const ls=localStorage.getItem(LS);
+      /* só o espelho sobrou: o navegador apagou o IndexedDB. Não tratar o espelho como banco. */
+      if(ls!==null&&ehEspelho(ls))ler=()=>{throw new Error('Os dados completos do Gefaz360 não estão mais no armazenamento deste navegador (IndexedDB) — ele pode ter sido limpo. Importe o último backup exportado.');};
+      else if(ls!==null){const migrado=await migraDoLocalStorage(ls);ler=()=>migrado;}
+    }
+  }catch(e){armazem=armazemLocal();ler=()=>localStorage.getItem(LS);}  /* IndexedDB falhou: segue no localStorage */
+  carregaBanco(ler);
+  if(armazem.tipo==='indexedDB'&&!loadError){
+    let ls=null;try{ls=localStorage.getItem(LS);}catch(e){}
+    const n=ls===null?0:mesclaEspelho(ls);
+    if(n){save();showStatus(`${n} item(ns) enviado(s) pelo Gefaz Calda incluído(s) no Gefaz360.`);}
+    else if(ls===null&&unreadDatabase!==null)try{localStorage.setItem(LS,espelhoDe(db));}catch(e){}
+    /* pede ao navegador para não apagar o IndexedDB sob pouca memória (o app instalado costuma ganhar direto) */
+    if(unreadDatabase!==null)navigator.storage?.persist?.().catch(()=>{});
+  }
+  try{temRecuperacao=(await armazem.get('recovery'))!==null;}catch(e){}
+  anoFiltro=safraDe(hoje);carregando=false;render();
+}
 /* gravação falhou (cota cheia, armazenamento bloqueado): sinaliza em vez de engolir —
    sem isto o usuário seguiria lançando dados que não estão sendo salvos */
-let saveErro=false;
-const save=(value=db,{recover=false}={})=>{try{
-  if(loadError){
-    if(!recover)return false;
-    // Nunca substituir o original ilegível sem preservar seus bytes.
-    const original=unreadDatabase??localStorage.getItem(LS);
-    if(original!==null)localStorage.setItem(LS+'-unread',original);
+let saveErro=false,filaGravacao=Promise.resolve();
+const save=(value=db,{recover=false}={})=>{
+  if(loadError&&!recover)return false;
+  const recuperando=!!loadError,original=recuperando?unreadDatabase:null;
+  let json,espelho;try{json=JSON.stringify(value);espelho=espelhoDe(value);}catch(e){saveErro=true;return false;}
+  if(armazem.tipo!=='indexedDB'){
+    try{
+      // Nunca substituir o original ilegível sem preservar seus bytes.
+      if(original!==null)localStorage.setItem(LS+'-unread',original);
+      localStorage.setItem(LS,json);loadError='';saveErro=false;return true;
+    }catch(e){saveErro=true;return false;}
   }
-  localStorage.setItem(LS,JSON.stringify(value));loadError='';saveErro=false;return true;
-}catch(e){saveErro=true;return false;}};
+  /* IndexedDB é assíncrono: a gravação entra numa fila (ordem garantida) e a falha aparece no aviso vermelho.
+     O original ilegível vai na mesma transação do banco novo. O espelho só é escrito depois do banco, porque
+     é ele que avisa as outras abas para recarregar. */
+  const pares=[...(original!==null?[['db-unread',original]]:[]),['db',json]];
+  filaGravacao=filaGravacao.then(()=>armazem.set(pares)).then(()=>{
+    saveErro=false;if(recuperando)loadError='';
+    try{localStorage.setItem(LS,espelho);}catch(e){/* o espelho é só a ponte com o Gefaz Calda */}
+  },e=>{saveErro=true;render();showStatus(`⚠️ Os dados NÃO foram gravados (${e?.message||e}). Exporte o backup em Cadastros & Dados.`,{timeout:0});});
+  return true;
+};
+/* importação, restauração e desfazer esperam a gravação terminar para decidir com o resultado real */
+async function salvarAgora(value,opcoes){if(!save(value,opcoes))return false;await filaGravacao;return !saveErro;}
 
 /* ============ util ============ */
 /* minimumFractionDigits explícito: sem ele, navegadores anteriores ao Intl de 2023 lançam RangeError (máx. 0 < mín. 2 do BRL) */
@@ -1371,11 +1485,14 @@ function pgConfig(){
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
         <button class="btn ghost" data-action="export">Exportar backup completo</button>
         <label class="btn ghost" style="display:inline-block;cursor:pointer">Importar JSON<input type="file" id="imp" accept=".json" style="display:none"></label>
-        <button class="btn ghost" data-action="restore-backup" ${localStorage.getItem(LS_RECOVERY)?'':'disabled'}>Restaurar último ponto de recuperação</button>
+        <button class="btn ghost" data-action="restore-backup" ${temRecuperacao?'':'disabled'}>Restaurar último ponto de recuperação</button>
         <button class="btn ghost" data-action="reset">Restaurar dados de exemplo</button>
       </div>
       <div id="imp-msg" class="sub" role="status" aria-live="polite" style="margin-top:8px"></div>
-      <p class="note">O backup completo inclui os registros, fotos e PDFs disponíveis neste navegador. Antes de importar, restaurar ou excluir, o sistema cria automaticamente um ponto de recuperação local.</p></div>
+      <p class="note">O backup completo inclui os registros, fotos e PDFs disponíveis neste navegador. Antes de importar, restaurar ou excluir, o sistema cria automaticamente um ponto de recuperação local.</p>
+      <p class="note" id="armazem-info">${armazem.tipo==='indexedDB'
+        ?'Os dados ficam no armazenamento próprio do Gefaz360 neste navegador (IndexedDB), separado do espaço de 5 MB que os outros apps do site dividem.'
+        :'⚠️ Este navegador não liberou o IndexedDB: os dados ficam no localStorage, cerca de 5 MB divididos com os outros apps do site. Exporte o backup com frequência.'}</p></div>
     <div class="panel"><h3>Novo talhão</h3>
       <form class="f" id="f-talhao">
         <label>Nome<input name="nome" required style="width:150px"></label>
@@ -2333,13 +2450,15 @@ function showStatus(message,{undo=false,timeout=15000}={}){
   if(undo&&undoState){const bt=document.createElement('button');bt.type='button';bt.textContent='Desfazer';bt.onclick=undoLast;box.appendChild(bt);}
   if(timeout)statusTimer=setTimeout(()=>{box.hidden=true;},timeout);
 }
-function saveRecovery(reason){
+async function saveRecovery(reason){
   if(loadError)return false;
-  try{localStorage.setItem(LS_RECOVERY,JSON.stringify({version:DB_VERSION,createdAt:new Date().toISOString(),reason,db}));return true;}
+  /* a cópia é tirada agora; a gravação espera a fila para não passar à frente de um save() pendente */
+  const copia=JSON.stringify({version:DB_VERSION,createdAt:new Date().toISOString(),reason,db});
+  try{await filaGravacao;await armazem.set([['recovery',copia]]);temRecuperacao=true;return true;}
   catch(e){showStatus('Não foi possível criar o ponto de recuperação: armazenamento cheio ou bloqueado.',{timeout:0});return false;}
 }
 async function beginUndo(label,fileIds=[]){
-  const recovered=saveRecovery(label);
+  const recovered=await saveRecovery(label);
   undoState={label,db:JSON.stringify(db),files:[]};
   for(const id of fileIds){try{const blob=await fileGet(id);if(blob)undoState.files.push({id,blob});}catch(e){}}
   return recovered;
@@ -2348,7 +2467,7 @@ async function undoLast(){
   if(!undoState)return;
   try{
     const previous=normalizeDatabase(JSON.parse(undoState.db),{strict:true});
-    if(!save(previous))throw new Error('Falha ao gravar a restauração.');
+    if(!(await salvarAgora(previous)))throw new Error('Falha ao gravar a restauração.');
     db=previous;
     for(const f of undoState.files)await filePut(f.id,f.blob);
     const label=undoState.label;undoState=null;render();showStatus(`Ação desfeita: ${label}.`);
@@ -2386,7 +2505,7 @@ async function importBackupPayload(payload){
     totalBytes+=blob.size;if(totalBytes>200*1048576)throw new Error('Os documentos do backup excedem o limite total de 200 MB.');
     prepared.push({oldId:f.id,id:uid(),blob});
   }
-  if(!loadError&&!saveRecovery('Antes da importação de backup'))throw new Error('Importação cancelada: não foi possível preservar o banco atual.');
+  if(!loadError&&!(await saveRecovery('Antes da importação de backup')))throw new Error('Importação cancelada: não foi possível preservar o banco atual.');
   // IDs novos tornam os anexos imutáveis: uma falha não altera os arquivos atuais
   // nem os referenciados pelo ponto de recuperação, mesmo se a aba for fechada.
   const staged=[];
@@ -2395,7 +2514,7 @@ async function importBackupPayload(payload){
       staged.push(f.id);await filePut(f.id,f.blob);
       const doc=candidate.documentos.find(d=>d.id===f.oldId);doc.id=f.id;doc.mime=f.blob.type;doc.size=f.blob.size;
     }
-    if(!save(candidate,{recover:true}))throw new Error('Não foi possível gravar o backup importado.');
+    if(!(await salvarAgora(candidate,{recover:true})))throw new Error('Não foi possível gravar o backup importado.');
   }catch(e){
     for(const id of staged){try{await fileDel(id);}catch(cleanupError){/* Órfãos não substituem arquivos existentes. */}}
     throw e;
@@ -2404,10 +2523,10 @@ async function importBackupPayload(payload){
   const missing=candidate.documentos.length-files.length;
   showStatus(`Backup importado com sucesso: ${files.length} arquivo(s) restaurado(s)${missing?`; ${missing} ausente(s) no arquivo importado`:''}.`,{timeout:missing?0:9000});
 }
-function restoreRecovery({preserveUndo=false}={}){
-  const stored=localStorage.getItem(LS_RECOVERY);if(!stored)throw new Error('Não há ponto de recuperação disponível.');
+async function restoreRecovery({preserveUndo=false}={}){
+  const stored=await armazem.get('recovery');if(!stored)throw new Error('Não há ponto de recuperação disponível.');
   const payload=JSON.parse(stored),candidate=normalizeDatabase(payload.db,{strict:true});
-  if(!save(candidate,{recover:true}))throw new Error('Não foi possível gravar o ponto de recuperação.');
+  if(!(await salvarAgora(candidate,{recover:true})))throw new Error('Não foi possível gravar o ponto de recuperação.');
   db=candidate;if(!preserveUndo)undoState=null;anoFiltro=safraDe(hoje);render();
 }
 const fmtKB=b=>b>=1048576?N(b/1048576,1)+' MB':N(b/1024,0)+' KB';
@@ -2725,6 +2844,7 @@ function validateForm(f){
 }
 
 function render(){
+  if(carregando)return;   /* iniciar() desenha a primeira tela quando o banco estiver lido */
   atualizaHoje();
   if(loadError){
     $nav.innerHTML='';document.getElementById('safraBox').innerHTML='';
@@ -2820,6 +2940,16 @@ function render(){
   const mf=document.getElementById('mapa-file');
   if(mf)mf.onchange=e=>{const f=e.target.files[0];if(f)lerArquivoMapa(f);};
   if(rota==='pvgest')updDT();
+  if(rota==='config')infoArmazenamento();
+}
+/* uso e persistência do armazenamento, completados depois do render (as APIs são assíncronas) */
+async function infoArmazenamento(){
+  const el=document.getElementById('armazem-info');if(!el||armazem.tipo!=='indexedDB'||!navigator.storage?.estimate)return;
+  try{
+    const [est,fixo]=await Promise.all([navigator.storage.estimate(),navigator.storage.persisted?.()]);
+    el.append(` Em uso: ${fmtKB(est.usage||0)} de ${fmtKB(est.quota||0)} disponíveis`+
+      (fixo===undefined?'.':fixo?' · protegido contra limpeza automática.':' · o navegador ainda pode limpar estes dados se faltar espaço — instale o app e mantenha o backup em dia.'));
+  }catch(e){}
 }
 $nav.addEventListener('click',e=>{const b=e.target.closest('[data-rota]');if(!b)return;
   const next=b.dataset.rota;if(!rotaValida(next))return;
@@ -2856,7 +2986,7 @@ const val=(f,n)=>f.elements[n]?f.elements[n].value.trim():'';
 const num=(f,n)=>parseFloat(f.elements[n]?.value)||0;
 $main.addEventListener('submit',async e=>{
   e.preventDefault();const f=e.target;atualizaHoje();
-  if(loadError)return;
+  if(loadError||carregando)return;
   if(f.hasAttribute('data-passive-form'))return;
   const wasEditing=!!f.dataset.editId;
   if(!validateForm(f))return;
@@ -3054,10 +3184,10 @@ function deleteBlock(col,id){
 function recordName(rec){return String(rec?.nome||rec?.codigo||rec?.titulo||rec?.desc||rec?.nf||rec?.data||'registro').slice(0,90);}
 
 $main.addEventListener('click',async e=>{
-  const b=e.target.closest('[data-action]');if(!b)return;atualizaHoje();
+  const b=e.target.closest('[data-action]');if(!b||carregando)return;atualizaHoje();
   const a=b.dataset.action,id=b.dataset.id;
   if(a==='export-unread'){
-    const raw=unreadDatabase??localStorage.getItem(LS);
+    const raw=unreadDatabase;
     if(raw!==null)downloadBlob(new Blob([raw],{type:'application/json'}),'gefaz360-dados-originais.json');
     return;
   }
@@ -3270,7 +3400,7 @@ $main.addEventListener('click',async e=>{
   else if(a==='restore-backup'){
     if(!confirm('Restaurar o último ponto de recuperação? Os dados atuais serão substituídos, mas esta ação poderá ser desfeita logo após.'))return;
     try{
-      const current=loadError?null:JSON.stringify(db);restoreRecovery({preserveUndo:true});
+      const current=loadError?null:JSON.stringify(db);await restoreRecovery({preserveUndo:true});
       undoState=current?{label:'Restauração do ponto de recuperação',db:current,files:[]}:null;
       showStatus('Ponto de recuperação restaurado.',{undo:!!current});
     }catch(err){showStatus('Falha ao restaurar: '+err.message,{timeout:0});}
@@ -3348,11 +3478,20 @@ document.addEventListener('keydown',e=>{
 
 /* outra aba salvou: recarrega o db para esta aba não sobrescrever com dados velhos.
    (o evento 'storage' só dispara nas OUTRAS abas, nunca na que gravou) */
-window.addEventListener('storage',e=>{
-  if(e.key===LS&&e.newValue){
-    try{db=normalizeDatabase(JSON.parse(e.newValue));render();showStatus('Dados atualizados por outra aba.');}
-    catch(err){showStatus('Outra aba tentou gravar dados inválidos; esta cópia foi preservada.',{timeout:0});}
+window.addEventListener('storage',async e=>{
+  if(e.key!==LS||!e.newValue||carregando)return;
+  if(armazem.tipo==='indexedDB'){
+    /* o espelho mudou: outra aba do Gefaz360 gravou (o espelho sai depois do banco) ou o Gefaz Calda
+       acrescentou uma receita — relê o banco completo e incorpora o que for novo */
+    try{
+      const bruto=await armazem.get('db');if(bruto!==null)db=normalizeDatabase(JSON.parse(bruto));
+      const n=mesclaEspelho(e.newValue);if(n)save();render();
+      showStatus(n?`${n} item(ns) recebido(s) do Gefaz Calda.`:'Dados atualizados por outra aba.');
+    }catch(err){showStatus('Não foi possível reler os dados gravados por outra aba; esta cópia foi preservada.',{timeout:0});}
+    return;
   }
+  try{db=normalizeDatabase(JSON.parse(e.newValue));render();showStatus('Dados atualizados por outra aba.');}
+  catch(err){showStatus('Outra aba tentou gravar dados inválidos; esta cópia foi preservada.',{timeout:0});}
 });
 
 /* virada do dia com o app aberto: redesenha a tela (datas padrão, atrasos, carência), mas nunca por
@@ -3387,7 +3526,7 @@ document.addEventListener('mousemove',e=>{
 });
 
 if(!location.hash)history.replaceState(null,'','#dash');
-render();
+iniciar();
 
 /* instalável (PWA): service worker com rede primeiro e cache offline */
 if('serviceWorker' in navigator)addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));

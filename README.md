@@ -5,8 +5,16 @@ pós-colheita e qualidade do café (COB/SCAA), financeiro, RH/turmas, oficina,
 documentos, mapas KML/KMZ/GeoJSON e ano-safra bienal.
 
 O app é composto por `index.html`, `app.css` e `app.js`. Não exige servidor de
-aplicação: os registros ficam no `localStorage` do navegador e os anexos no
-IndexedDB do mesmo navegador/perfil.
+aplicação: os registros e o ponto de recuperação ficam no IndexedDB `gefaz360-dados`
+e os anexos no IndexedDB `gefaz360-files`, ambos no navegador/perfil.
+
+O `localStorage` de `allanwag.github.io` (~5 MB) é dividido por todos os apps do
+site, por isso guarda só um espelho pequeno (`pvgest-erp-v1`) com talhões,
+defensivos e receitas — a ponte com o Gefaz Calda, que lê esse espelho e pode
+acrescentar receitas nele; o Gefaz360 incorpora os itens novos ao abrir ou quando
+o espelho muda. Na primeira abertura, bancos antigos são copiados do
+`localStorage` para o IndexedDB, conferidos e só então trocados pelo espelho. Sem
+IndexedDB, o app continua no `localStorage` como antes.
 
 ## Ordens de serviço operacionais
 
