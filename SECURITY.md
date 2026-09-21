@@ -2,8 +2,10 @@
 
 ## Modelo de dados
 
-O Gefaz360 é local-first. Registros ficam no `localStorage`; fotos e PDFs ficam no
-IndexedDB. Não há autenticação nem sincronização remota. Portanto, o isolamento
+O Gefaz360 é local-first. Registros e ponto de recuperação ficam no IndexedDB
+(`gefaz360-dados`); fotos e PDFs, no IndexedDB `gefaz360-files`. O `localStorage`
+guarda só um espelho de talhões, defensivos e receitas para o Gefaz Calda (mesma
+origem); itens novos vindos dele são validados e higienizados antes de entrar no banco. Não há autenticação nem sincronização remota. Portanto, o isolamento
 depende do dispositivo e do perfil do navegador.
 
 ## Controles implementados
