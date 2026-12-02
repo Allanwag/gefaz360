@@ -496,13 +496,21 @@ function mesclaEspelho(texto){
   if(!m||typeof m!=='object')return 0;
   const idOk=x=>x&&typeof x.id==='string'&&/^[A-Za-z0-9._:-]{1,128}$/.test(x.id);
   const novos=k=>(Array.isArray(m[k])?m[k]:[]).filter(x=>idOk(x)&&!(m._base?.[k]||[]).includes(x.id)&&!db[k].some(y=>y.id===x.id));
+  /* carência em branco fica em branco ("não informada"): 0 quer dizer "sem carência" e liberaria a colheita */
+  const prazo=v=>temValor(v)&&Number.isFinite(+v)&&+v>=0?+v:null;
   const defs=novos('defensivos').map(p=>({id:p.id,nome:String(p.nome||'Produto'),classe:String(p.classe||'—'),unidade:String(p.unidade||'L'),
-    preco:+p.preco||0,qtd:+p.qtd||0,min:+p.min||0,carencia:+p.carencia||0,reentrada:+p.reentrada||0}));
+    preco:+p.preco||0,qtd:+p.qtd||0,min:+p.min||0,carencia:prazo(p.carencia),reentrada:prazo(p.reentrada)??0}));
+  /* produto que já existe aqui: o Gefaz Calda só completa a carência em branco; número cadastrado aqui manda */
+  let completados=0;
+  for(const p of Array.isArray(m.defensivos)?m.defensivos:[]){
+    const aqui=idOk(p)&&db.defensivos.find(y=>y.id===p.id);
+    if(aqui&&!temValor(aqui.carencia)&&prazo(p.carencia)!==null){aqui.carencia=prazo(p.carencia);completados++;}
+  }
   const produtos=new Set([...db.defensivos,...defs].map(p=>p.id));
   const recs=novos('receitas').map(r=>({id:r.id,nome:String(r.nome||'Receita'),cultura:String(r.cultura||''),alvo:String(r.alvo||''),
     volumeHa:+r.volumeHa||200,itens:(Array.isArray(r.itens)?r.itens:[]).filter(i=>produtos.has(i?.prodId)).map(i=>({prodId:i.prodId,dose:+i.dose||0}))}));
   db.defensivos.push(...defs);db.receitas.push(...recs);
-  return defs.length+recs.length;
+  return defs.length+recs.length+completados;
 }
 
 let armazem=armazemLocal(),carregando=true,temRecuperacao=false;

@@ -927,6 +927,26 @@ test('receita enviada pelo Gefaz Calda entra no banco e exclusões do Gefaz360 n
   assert.ok(a.run("db.receitas.some(r=>r.id==='gc-rec2')"));assert.match(a.run("kv.get('db')"),/gc-rec2/);
 });
 
+test('defensivo do Gefaz Calda sem carência entra como "não informada", nunca como 0',async()=>{
+  const {a}=await migrado();
+  const pid=a.run("db.defensivos.find(p=>p.nome.startsWith('Azoxistrobina')).id");
+  a.run(`db.defensivos.find(p=>p.id===${JSON.stringify(pid)}).carencia=null`);await a.run('save()');await a.run('filaGravacao');
+  const m=JSON.parse(a.storage.get(LS_KEY));
+  m.defensivos.push({id:'gc-sem',nome:'Fungicida X',classe:'Fungicida',unidade:'L',qtd:0,carencia:null,reentrada:null},
+    {id:'gc-com',nome:'Priori Xtra',classe:'Fungicida',unidade:'L',qtd:0,carencia:30,reentrada:24});
+  // o Gefaz Calda completa a carência em branco de um produto que já existe
+  m.defensivos.find(p=>p.id===pid).carencia=30;
+  const texto=JSON.stringify(m);a.storage.set(LS_KEY,texto);
+  await a.events['window:storage']({key:LS_KEY,newValue:texto});await a.run('filaGravacao');
+  assert.equal(a.run("db.defensivos.find(p=>p.id==='gc-sem').carencia"),null,'sem carência conhecida não pode liberar a colheita');
+  assert.equal(a.run("carenciaNaoInformada(db.defensivos.find(p=>p.id==='gc-sem'))"),true);
+  assert.equal(a.run("db.defensivos.find(p=>p.id==='gc-com').carencia"),30);
+  assert.equal(a.run(`db.defensivos.find(p=>p.id===${JSON.stringify(pid)}).carencia`),30,'carência em branco completada');
+  // número já cadastrado no Gefaz360 não é trocado pelo do espelho
+  const m2=JSON.parse(a.storage.get(LS_KEY));m2.defensivos.find(p=>p.id==='gc-com').carencia=7;
+  const t2=JSON.stringify(m2);a.storage.set(LS_KEY,t2);await a.events['window:storage']({key:LS_KEY,newValue:t2});
+  assert.equal(a.run("db.defensivos.find(p=>p.id==='gc-com').carencia"),30);
+});
 
 test('IndexedDB apagado com só o espelho no localStorage: bloqueia em vez de carregar o espelho como banco',async()=>{
   const a=await setup();a.run(modoIndexedDB);a.storage.set(LS_KEY,a.run('espelhoDe(db)'));
